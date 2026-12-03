@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex">
+<title>NCSHS Portal · Face ID</title>
+<style>
+*{box-sizing:border-box}
+html,body{margin:0;height:100%}
+body{background:#eef1f7;font:14px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:#1d2433;display:flex;flex-direction:column}
+header{display:flex;align-items:center;gap:10px;padding:10px 14px;background:#17306b;color:#fff;border-bottom:3px solid #f2c230}
+header b{font-size:15px}
+header small{display:block;opacity:.8;font-size:11.5px}
+header svg{width:26px;height:26px;flex:none}
+main{flex:1;display:flex;flex-direction:column;padding:12px 14px 14px;max-width:520px;width:100%;margin:0 auto}
+.cam{position:relative;width:100%;aspect-ratio:4/3;background:#0e1730;border-radius:12px;overflow:hidden}
+.cam video{width:100%;height:100%;object-fit:cover;transform:scaleX(-1)}
+.ring{position:absolute;left:50%;top:48%;width:56%;aspect-ratio:3/4;transform:translate(-50%,-50%);border:3px dashed rgba(255,255,255,.7);border-radius:50%}
+.ring.ok{border:3px solid #34d27b}
+#msg{margin-top:10px;min-height:44px;padding:9px 10px;border-radius:9px;background:#fff;color:#17306b;font-weight:600;text-align:center}
+#msg.no{background:#fdecec;color:#9b1c1c}
+#msg.ok{background:#eaf7ef;color:#1e6b3f}
+.bar{height:6px;border-radius:3px;background:#dde2ec;overflow:hidden;margin:8px 0 0}
+.bar b{display:block;height:100%;width:0;background:#1e9e5a;transition:width .25s}
+.btns{display:flex;gap:8px;margin-top:12px}
+.btns button{flex:1;padding:11px 12px;border:0;border-radius:10px;font:700 14px system-ui,sans-serif;cursor:pointer}
+.y{background:#f2c230;color:#17306b}.g{background:#fff;color:#17306b;border:1px solid #d5dbe7!important}
+.note{font-size:12px;color:#5d6678;margin:10px 0 0;text-align:center}
+</style>
+</head>
+<body>
+<header>
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8V5a2 2 0 0 1 2-2h3M16 3h3a2 2 0 0 1 2 2v3M21 16v3a2 2 0 0 1-2 2h-3M8 21H5a2 2 0 0 1-2-2v-3"/><path d="M9 10h.01M15 10h.01"/><path d="M9.5 15a3.5 3.5 0 0 0 5 0"/></svg>
+  <div><b id="ttl">Face ID</b><small>Naga City Science High School · Grades Portal</small></div>
+</header>
+<main>
+  <div class="cam"><video playsinline muted></video><div class="ring"></div></div>
+  <div id="msg">Starting the camera…</div>
+  <div class="bar"><b id="bar"></b></div>
+  <div class="btns"><button class="g" id="cancel" type="button">Cancel</button></div>
+  <p class="note">Only a face code (a list of numbers) is sent to the portal. No photo is saved.</p>
+</main>
+<script src="https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js"></script>
+<script>
+(function () {
+  var MODELS = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
+  var q = new URLSearchParams(location.search);
+  var mode = q.get('mode') === 'enroll' ? 'enroll' : 'login';
+  var target = q.get('o') || '';
+  // only answer the school portal (Apps Script pages are served from *.googleusercontent.com)
+  var okTarget = /^https:\/\/[a-z0-9-]+-script\.googleusercontent\.com$/.test(target);
+  var video = document.querySelector('video'), ring = document.querySelector('.ring');
+  var msgEl = document.getElementById('msg'), barEl = document.getElementById('bar'), btns = document.querySelector('.btns');
+  var stream = null, done = false;
+  document.getElementById('ttl').textContent = mode === 'enroll' ? 'Register your face' : 'Log in with face';
+  function say(t, cls) { msgEl.textContent = t; msgEl.className = cls || ''; }
+  function bar(p) { barEl.style.width = Math.round(p * 100) + '%'; }
+  function send(obj) {
+    obj.ncshsFace = 1; obj.mode = mode;
+    if (window.opener && okTarget) window.opener.postMessage(obj, target);
+  }
+  function stop() { if (stream) { stream.getTracks().forEach(function (t) { t.stop(); }); stream = null; } }
+  function finish(obj) { done = true; stop(); send(obj); setTimeout(function () { window.close(); }, 600); }
+  function fail(t) {
+    stop(); say(t, 'no');
+    if (!document.getElementById('again')) {
+      btns.insertAdjacentHTML('beforeend', '<button class="y" id="again" type="button">Try again</button>');
+      document.getElementById('again').onclick = function () { location.reload(); };
+    }
+  }
+  document.getElementById('cancel').onclick = function () { finish({ cancel: true }); };
+  window.addEventListener('beforeunload', function () { if (!done) send({ cancel: true }); });
+
+  if (!window.opener || !okTarget) { say('Open this from the Grades Portal: tap "Log in with face" or the FACE ID button.', 'no'); return; }
+  if (!window.faceapi) { fail('Could not load face recognition. Check the internet connection.'); return; }
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { fail('This browser cannot use the camera. Use your password instead.'); return; }
+
+  function ear(pts) {
+    function one(p) { var d = function (a, b) { return Math.hypot(a.x - b.x, a.y - b.y); }; return (d(p[1], p[5]) + d(p[2], p[4])) / (2 * d(p[0], p[3])); }
+    return (one(pts.slice(36, 42)) + one(pts.slice(42, 48))) / 2;
+  }
+
+  navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } }, audio: false })
+    .catch(function (e) {
+      var n = e && e.name;
+      throw new Error(n === 'NotAllowedError' || n === 'SecurityError' ? 'The camera is blocked. Click the camera icon in the address bar, choose Allow, then tap Try again.'
+        : n === 'NotFoundError' || n === 'OverconstrainedError' ? 'No camera was found on this device. Use your password instead.'
+        : n === 'NotReadableError' ? 'The camera is being used by another app. Close it and try again.' : 'The camera could not start.');
+    })
+    .then(function (s) { stream = s; video.srcObject = s; return video.play(); })
+    .then(function () {
+      say('Loading face recognition… (first time only)');
+      return Promise.all([
+        faceapi.nets.tinyFaceDetector.loadFromUri(MODELS),
+        faceapi.nets.faceLandmark68Net.loadFromUri(MODELS),
+        faceapi.nets.faceRecognitionNet.loadFromUri(MODELS)
+      ]);
+    })
+    .then(run)
+    .catch(function (e) { fail(e.message || String(e)); });
+
+  function run() {
+    var opts = new faceapi.TinyFaceDetectorOptions({ inputSize: 224, scoreThreshold: 0.45 });
+    var got = [], last = 0, NEED = mode === 'enroll' ? 5 : 3, started = Date.now();
+    var base = 0, n = 0, closed = false, blinked = mode === 'enroll';
+    say(mode === 'enroll' ? 'Center your face inside the oval.' : 'Look at the camera…');
+    (function tick() {
+      if (done || !stream) return;
+      if (Date.now() - started > 60000) return fail('Took too long. Tap Try again, or use your password.');
+      faceapi.detectAllFaces(video, opts).withFaceLandmarks().withFaceDescriptors().then(function (all) {
+        if (done || !stream) return;
+        var f = null;
+        if (all.length > 1) say('Only one face, please.', 'no');
+        else if (!all.length) say('Center your face inside the oval.');
+        else if (all[0].detection.box.width < (video.videoWidth || 640) * 0.22) say('Come a little closer.');
+        else f = all[0];
+        ring.classList.toggle('ok', !!f);
+        if (f) step(f);
+        if (!done) setTimeout(tick, 120);
+      }).catch(function (e) { fail(e.message || String(e)); });
+    })();
+
+    function step(f) {
+      var e = ear(f.landmarks.positions), now = Date.now();
+      if (!blinked) {
+        if (n < 6) { base = (base * n + e) / (n + 1); n++; say('Look at the camera…'); return; }
+        if (!closed && e < base * 0.72) closed = true;
+        else if (closed && e > base * 0.88) blinked = true;
+        if (!closed && e > base) base = base * 0.9 + e * 0.1;
+        say(blinked ? 'Got it. Hold still…' : 'Now blink once.', blinked ? 'ok' : '');
+        bar(blinked ? 0.4 : closed ? 0.25 : 0.1);
+        return;
+      }
+      if (mode === 'login' && e < base * 0.8) return;          // eyes open for the matching frames
+      if (now - last < (mode === 'enroll' ? 450 : 250)) return;
+      last = now; got.push(Array.prototype.slice.call(f.descriptor));
+      var p = got.length / NEED;
+      bar(mode === 'enroll' ? p : 0.4 + 0.6 * p);
+      if (mode === 'enroll') say(got.length < NEED ? (got.length === 2 ? 'Turn your head slightly left and right… ' : 'Hold still… ') + got.length + ' of ' + NEED : 'Done! Returning to the portal…', 'ok');
+      if (got.length >= NEED) { say(mode === 'enroll' ? 'Done! Returning to the portal…' : 'Checking…', 'ok'); finish({ descriptors: got, blinked: mode === 'login' }); }
+    }
+  }
+})();
+</script>
+</body>
+</html>
