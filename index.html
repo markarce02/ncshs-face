@@ -76,10 +76,20 @@ main{flex:1;display:flex;flex-direction:column;padding:12px 14px 14px;max-width:
   if (!window.faceapi) { fail('Could not load face recognition. Check the internet connection.'); return; }
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { fail('This browser cannot use the camera. Use your password instead.'); return; }
 
-  function ear(pts) {
-    function one(p) { var d = function (a, b) { return Math.hypot(a.x - b.x, a.y - b.y); }; return (d(p[1], p[5]) + d(p[2], p[4])) / (2 * d(p[0], p[3])); }
-    return (one(pts.slice(36, 42)) + one(pts.slice(42, 48))) / 2;
-  }
+  // start loading the face models while the camera is starting (they are cached after the first time)
+  var models = Promise.all([
+    faceapi.nets.tinyFaceDetector.loadFromUri(MODELS),
+    faceapi.nets.faceLandmark68Net.loadFromUri(MODELS),
+    faceapi.nets.faceRecognitionNet.loadFromUri(MODELS)
+  ]).then(function () {
+    // warm up once so the first real frame is not slow
+    var c = document.createElement('canvas'); c.width = c.height = 150;
+    return faceapi.computeFaceDescriptor(c).then(function () {
+      return faceapi.detectAllFaces(c, new faceapi.TinyFaceDetectorOptions({ inputSize: 160 }));
+    });
+  });
+  var slowNote = setTimeout(function () { if (!done && !running) say('Loading face recognition… (only slow the first time)'); }, 1500);
+  var running = false;
 
   navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } }, audio: false })
     .catch(function (e) {
@@ -89,56 +99,89 @@ main{flex:1;display:flex;flex-direction:column;padding:12px 14px 14px;max-width:
         : n === 'NotReadableError' ? 'The camera is being used by another app. Close it and try again.' : 'The camera could not start.');
     })
     .then(function (s) { stream = s; video.srcObject = s; return video.play(); })
-    .then(function () {
-      say('Loading face recognition… (first time only)');
-      return Promise.all([
-        faceapi.nets.tinyFaceDetector.loadFromUri(MODELS),
-        faceapi.nets.faceLandmark68Net.loadFromUri(MODELS),
-        faceapi.nets.faceRecognitionNet.loadFromUri(MODELS)
-      ]);
-    })
-    .then(run)
-    .catch(function (e) { fail(e.message || String(e)); });
+    .then(function () { say('Getting ready…'); return models; })
+    .then(function () { clearTimeout(slowNote); running = true; run(); })
+    .catch(function (e) { clearTimeout(slowNote); fail(e.message || String(e)); });
+
+  function ear(pts) {
+    function one(p) { var d = function (a, b) { return Math.hypot(a.x - b.x, a.y - b.y); }; return (d(p[1], p[5]) + d(p[2], p[4])) / (2 * d(p[0], p[3])); }
+    return (one(pts.slice(36, 42)) + one(pts.slice(42, 48))) / 2;
+  }
+  // where the nose sits between the outer eye corners: about 0.5 facing forward, lower/higher when turned
+  function yaw(pts) { var l = pts[36].x, r = pts[45].x; return (pts[30].x - l) / ((r - l) || 1); }
+  function median(a) { var b = a.slice().sort(function (x, y) { return x - y; }); return b[Math.floor(b.length / 2)]; }
+
+  // liveness: a blink OR a small head turn and back (works even when the camera check is slow)
+  function Live() {
+    var eHist = [], y0 = null, yHist = [], closedSeen = false, turned = false;
+    this.ok = false;
+    this.push = function (pts) {
+      var e = ear(pts), y = yaw(pts);
+      if (eHist.length < 4) { eHist.push(e); yHist.push(y); return 'warm'; }
+      var base = median(eHist), yb = y0 == null ? (y0 = median(yHist)) : y0;
+      if (e < base * 0.88) closedSeen = true;
+      else {
+        if (closedSeen && e > base * 0.95) this.ok = 'blink';
+        if (e > base * 0.93) { eHist.push(e); if (eHist.length > 12) eHist.shift(); }   // learn the open-eye level
+      }
+      if (Math.abs(y - yb) > 0.09) turned = true;
+      else if (turned && Math.abs(y - yb) < 0.05) this.ok = this.ok || 'turn';
+      this.eyesOpen = e > base * 0.9;
+      return closedSeen ? 'closed' : turned ? 'turned' : 'wait';
+    };
+  }
 
   function run() {
-    var opts = new faceapi.TinyFaceDetectorOptions({ inputSize: 224, scoreThreshold: 0.45 });
-    var got = [], last = 0, NEED = mode === 'enroll' ? 5 : 3, started = Date.now();
-    var base = 0, n = 0, closed = false, blinked = mode === 'enroll';
+    // fast loop: find the face + eye/nose points only; the face code is made only for the frames we keep
+    var fast = new faceapi.TinyFaceDetectorOptions({ inputSize: 160, scoreThreshold: 0.4 });
+    var sure = new faceapi.TinyFaceDetectorOptions({ inputSize: 224, scoreThreshold: 0.4 });
+    var got = [], last = 0, NEED = mode === 'enroll' ? 5 : 3, started = Date.now(), misses = 0;
+    var live = new Live(), passed = mode === 'enroll';
     say(mode === 'enroll' ? 'Center your face inside the oval.' : 'Look at the camera…');
     (function tick() {
       if (done || !stream) return;
       if (Date.now() - started > 60000) return fail('Took too long. Tap Try again, or use your password.');
-      faceapi.detectAllFaces(video, opts).withFaceLandmarks().withFaceDescriptors().then(function (all) {
+      faceapi.detectAllFaces(video, misses > 3 ? sure : fast).withFaceLandmarks().then(function (all) {
         if (done || !stream) return;
         var f = null;
         if (all.length > 1) say('Only one face, please.', 'no');
-        else if (!all.length) say('Center your face inside the oval.');
-        else if (all[0].detection.box.width < (video.videoWidth || 640) * 0.22) say('Come a little closer.');
-        else f = all[0];
+        else if (!all.length) { misses++; say('Center your face inside the oval.'); }
+        else if (all[0].detection.box.width < (video.videoWidth || 640) * 0.2) say('Come a little closer.');
+        else { f = all[0]; misses = 0; }
         ring.classList.toggle('ok', !!f);
-        if (f) step(f);
-        if (!done) setTimeout(tick, 120);
-      }).catch(function (e) { fail(e.message || String(e)); });
+        return f ? step(f) : null;
+      }).then(function () { if (!done) requestAnimationFrame(tick); })
+        .catch(function (e) { fail(e.message || String(e)); });
     })();
 
+    function capture(f) {
+      return faceapi.extractFaces(video, [f.alignedRect]).then(function (c) {
+        return faceapi.computeFaceDescriptor(c[0]);
+      }).then(function (d) { return Array.prototype.slice.call(d); });
+    }
+
     function step(f) {
-      var e = ear(f.landmarks.positions), now = Date.now();
-      if (!blinked) {
-        if (n < 6) { base = (base * n + e) / (n + 1); n++; say('Look at the camera…'); return; }
-        if (!closed && e < base * 0.72) closed = true;
-        else if (closed && e > base * 0.88) blinked = true;
-        if (!closed && e > base) base = base * 0.9 + e * 0.1;
-        say(blinked ? 'Got it. Hold still…' : 'Now blink once.', blinked ? 'ok' : '');
-        bar(blinked ? 0.4 : closed ? 0.25 : 0.1);
-        return;
+      var now = Date.now();
+      if (!passed) {
+        var st = live.push(f.landmarks.positions);
+        if (live.ok) { passed = true; say('Got it. Hold still…', 'ok'); bar(0.4); }
+        else {
+          say(st === 'warm' ? 'Look at the camera…' : st === 'turned' ? 'Now face the camera again.' : 'Turn your head a little to the left or right, then face the camera again.');
+          bar(st === 'warm' ? 0.05 : st === 'wait' ? 0.12 : 0.25);
+          return;
+        }
       }
-      if (mode === 'login' && e < base * 0.8) return;          // eyes open for the matching frames
-      if (now - last < (mode === 'enroll' ? 450 : 250)) return;
-      last = now; got.push(Array.prototype.slice.call(f.descriptor));
-      var p = got.length / NEED;
-      bar(mode === 'enroll' ? p : 0.4 + 0.6 * p);
-      if (mode === 'enroll') say(got.length < NEED ? (got.length === 2 ? 'Turn your head slightly left and right… ' : 'Hold still… ') + got.length + ' of ' + NEED : 'Done! Returning to the portal…', 'ok');
-      if (got.length >= NEED) { say(mode === 'enroll' ? 'Done! Returning to the portal…' : 'Checking…', 'ok'); finish({ descriptors: got, blinked: mode === 'login' }); }
+      if (mode === 'login' && live.eyesOpen === false) return;  // eyes open for the matching frames
+      if (now - last < (mode === 'enroll' ? 250 : 100)) return;
+      last = now;
+      return capture(f).then(function (d) {
+        if (done) return;
+        got.push(d);
+        var p = got.length / NEED;
+        bar(mode === 'enroll' ? p : 0.4 + 0.6 * p);
+        if (mode === 'enroll' && got.length < NEED) say((got.length === 2 ? 'Turn your head slightly left and right… ' : 'Hold still… ') + got.length + ' of ' + NEED, 'ok');
+        if (got.length >= NEED) { say(mode === 'enroll' ? 'Done! Returning to the portal…' : 'Checking…', 'ok'); finish({ descriptors: got, blinked: mode === 'login' }); }
+      });
     }
   }
 })();
